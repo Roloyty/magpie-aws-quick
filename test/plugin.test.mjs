@@ -8,6 +8,18 @@ import { rememberDiscovery } from '../lib/oauth.mjs'
 
 const tmp = () => mkdtempSync(path.join(tmpdir(), 'plugin-test-'))
 
+test('all Quick modes advertise selectable reasoning efforts', async () => {
+  const plugin = await AwsQuickAuthPlugin(null, { sessionReuse: false })
+  const models = await plugin.provider.models({}, { auth: { type: 'api', key: 'test' } })
+  assert.deepEqual(Object.keys(models).sort(), ['advanced', 'balanced', 'fast', 'smart'])
+  for (const model of Object.values(models)) {
+    assert.deepEqual(Object.keys(model.variants), ['none', 'low', 'medium', 'high', 'max'])
+    for (const [level, settings] of Object.entries(model.variants)) {
+      assert.equal(settings.reasoningEffort, level)
+    }
+  }
+})
+
 /** Mock fetch answering the OIDC endpoints the login flow calls. */
 const mockFetch = async (url) => {
   const u = String(url)

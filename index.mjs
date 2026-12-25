@@ -60,7 +60,7 @@ import { handleChatCompletions, handleModels } from './lib/handler.mjs'
 import {
   createSessionStore, SESSION_DEFAULTS, sessionKeyFromHeaders, scopeHintFromHeaders,
 } from './lib/sessions.mjs'
-import { MODELS } from './lib/translate.mjs'
+import { EFFORT_LEVELS, MODELS } from './lib/translate.mjs'
 import {
   createSessionStore as createOAuthStore, createDirectBackend,
   startOAuthLogin, takeDiscovery, keyForSession, accountIdentity, OAuthError, defaultStoreDir, oauthDeviceId, isDeviceId,
@@ -74,6 +74,11 @@ const BASE = 'https://quick.aws.com/magpie-aws-quick/v1'
 
 const BASE_MODEL = {
   limit: { context: 1000000, output: 64000 },
+  // Magpie lists variant keys in its picker. effortFor maps 'none' back to Quick's 'off'.
+  variants: Object.fromEntries(EFFORT_LEVELS.map((level) => {
+    const effort = level === 'off' ? 'none' : level
+    return [effort, { reasoningEffort: effort }]
+  })),
   // Quick's own agent tools run server-side; OpenAI-style function calling is
   // layered on top as a <tool_call> text convention (lib/tools.mjs).
   tool_call: true,

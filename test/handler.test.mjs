@@ -62,6 +62,22 @@ test('models endpoint returns the four agent modes', async () => {
   assert.deepEqual(data.data.map((m) => m.id).sort(), ['advanced', 'balanced', 'fast', 'smart'])
 })
 
+test('the Magpie effort header overrides the body and reaches Quick on each turn', async () => {
+  const { _internal } = await import('../index.mjs')
+  const quickFetch = _internal.makeFetch(outpostMgr, { log: () => {} })
+  const levels = { none: 'off', low: 'low', medium: 'medium', high: 'high', max: 'max' }
+  for (const [level, expected] of Object.entries(levels)) {
+    const res = await quickFetch(_internal.BASE + '/chat/completions', {
+      method: 'POST',
+      headers: { 'X-Magpie-Effort': level },
+      body: JSON.stringify({ model: 'smart', reasoning_effort: 'low', messages: [{ role: 'user', content: 'hello' }] }),
+    })
+    assert.equal(res.status, 200)
+    await res.json()
+    assert.equal(fake.state.userMessages.at(-1).payload.thinking_effort, expected)
+  }
+})
+
 test('non-stream chat completion returns assembled text + usage', async () => {
   const res = await req({ model: 'fast', messages: [{ role: 'user', content: 'capital of France?' }] })
   assert.equal(res.status, 200)

@@ -144,8 +144,9 @@ Quick 的 `user_message` 用 `agent_mode` 选择档位，服务端再路由到�
 | `smart` | smart | `us.anthropic.claude-opus-5-5` |
 | `advanced` | advanced | （服务端可能归一到 smart） |
 
-`X-Magpie-Effort` 头（或 body 的 `reasoning_effort`/`thinking_effort`）映射到
-`thinking_effort`：`off/low/medium/high/max`。
+四种模式均可选择思考强度，支持 `none`（关闭）、`low`、`medium`、`high` 和 `max`。
+插件优先读取 `X-Magpie-Effort` 请求头，其次读取请求体的 `reasoning_effort` 或
+`thinking_effort`。选择 `none` 时向 Quick 发送 `off`，未指定时使用 Quick 的默认值。
 
 ## 免责声明
 

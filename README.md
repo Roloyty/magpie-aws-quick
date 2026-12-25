@@ -179,8 +179,10 @@ concrete model (`resolved_model_id`/`served_model_id` in `turn_usage`):
 | `smart` | smart | `us.anthropic.claude-opus-5-5` |
 | `advanced` | advanced | (may normalize to smart) |
 
-The `X-Magpie-Effort` header (or body's `reasoning_effort`/`thinking_effort`)
-maps to `thinking_effort`: `off/low/medium/high/max`.
+All four modes offer `none`, `low`, `medium`, `high` and `max` in the reasoning
+effort picker. The plugin reads `X-Magpie-Effort` first, then the body's
+`reasoning_effort` or `thinking_effort`. It sends `none` as `off` to Quick.
+Leaving the effort unset uses Quick's default.
 
 ## Disclaimer
 
