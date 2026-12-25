@@ -1,8 +1,9 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import {
-  createSessionStore, chainHashes, sessionScope, findContinuation,
-  extendHash, replyMessage, canonMessage,
+  createSessionStore, chainHashes, sessionScope, stripSystemForScope, findContinuation,
+  extendHash, replyMessage, canonMessage, sessionKeyFromHeaders, scopeHintFromHeaders,
+  normalizeSessionKey,
 } from '../lib/sessions.mjs'
 
 const scope = sessionScope('acct1', 'smart', 'sys', [])
@@ -273,4 +274,112 @@ test('a call block echoed as text hashes like the call it became (#41)', () => {
   // the markup is stripped even when structured calls are present: only the
   // prose plus the call identities remain
   assert.equal(fenced, canonMessage({ role: 'assistant', content: 'Sure.', tool_calls: [{ id: 'call_x', function: { name: 'Read', arguments: '{"other":1}' } }] }))
+})
+
+test('stripSystemForScope supports strings, /pattern/flags, RegExp instances, and skips invalid entries', () => {
+  const sys = 'You are the main agent.\nCurrent time: 2026-12-21T10:00:00Z\n<git-status>\nM a.js\n</git-status>\nWorkdir: /tmp/run-42/id\nKeep concise.'
+  const logs = []
+  const re = /Keep\s+concise\./y
+  re.lastIndex = 5
+  const stripped = stripSystemForScope(sys, [
+    '/^Current time:.*$/m',
+    '/<git-status>[\\s\\S]*?<\\/git-status>/i',
+    '/tmp/run-\\d+/id',
+    '[unclosed-regex',
+    re,
+  ], { log: (m) => logs.push(m) })
+  assert.equal(stripped.replace(/\s+/g, ' ').trim(), 'You are the main agent. Workdir:')
+  assert.equal(re.lastIndex, 5, 'caller RegExp lastIndex must not be mutated')
+  assert.equal(logs.length, 1, 'invalid regex should be logged and skipped')
+})
+
+test('stripSystemForScope enforces pattern count/length caps and logs invalid entry types', () => {
+  const logs = []
+  const tooLongStr = 'a'.repeat(513)
+  const tooLongRe = new RegExp('b'.repeat(513))
+  const out = stripSystemForScope('hello world', [
+    null, undefined, '', '   ',
+    tooLongStr,
+    tooLongRe,
+    0, false, 123, {},
+    'world',
+  ], { log: (m) => logs.push(m) })
+  assert.equal(out.trim(), 'hello')
+  assert.equal(logs.length, 6, '2 oversized + 4 bad-type entries should each log once')
+
+  const capLogs = []
+  const many = Array.from({ length: 35 }, (_, i) => `\\btok${i}\\b`)
+  const capped = stripSystemForScope('tok0 tok31 tok32 tok34', many, { log: (m) => capLogs.push(m) })
+  assert.equal(capped.replace(/\s+/g, ' ').trim(), 'tok32 tok34')
+  assert.equal(capLogs.length, 1, 'exceeding 32 patterns should log once')
+})
+
+test('sessionScope stripPatterns stabilizes volatile system segments while isolating distinct prompts', () => {
+  const base = 'You are the main coding agent.'
+  const sub = 'You are a read-only exploration subagent.'
+  const sys1 = `${base}\nCurrent time: 2026-12-21T10:00:00Z\n<git-status>clean</git-status>`
+  const sys2 = `${base}\nCurrent time: 2026-12-21T10:05:42Z\n<git-status>M lib/sessions.mjs</git-status>`
+  const sub1 = `${sub}\nCurrent time: 2026-12-21T10:00:00Z\n<git-status>clean</git-status>`
+  const stripPatterns = ['Current time:[^\\n]*', '/<git-status>[\\s\\S]*?<\\/git-status>/']
+
+  // Default remains strict when opt-in options are omitted
+  assert.notEqual(sessionScope('acct1', 'smart', sys1, null), sessionScope('acct1', 'smart', sys2, null))
+  assert.equal(sessionScope('acct1', 'smart', base, null), sessionScope('acct1', 'smart', base, null, {}))
+
+  // With stripPatterns, volatile segments stabilize while main vs subagent stay isolated
+  assert.equal(
+    sessionScope('acct1', 'smart', sys1, null, { stripPatterns }),
+    sessionScope('acct1', 'smart', sys2, null, { stripPatterns }),
+  )
+  assert.notEqual(
+    sessionScope('acct1', 'smart', sys1, null, { stripPatterns }),
+    sessionScope('acct1', 'smart', sub1, null, { stripPatterns }),
+  )
+})
+
+test('sessionScope scopeHint stabilizes scope across volatile prompts, stays namespaced, and avoids prefix collisions', () => {
+  const h1 = sessionScope('acct1', 'smart', 'prompt v1 with ts=1', null, { scopeHint: 'main-agent' })
+  const h2 = sessionScope('acct1', 'smart', 'completely different prompt ts=2', null, { scopeHint: 'main-agent' })
+  assert.equal(h1, h2)
+  assert.notEqual(h1, sessionScope('acct1', 'smart', 'prompt v1 with ts=1', null, { scopeHint: 'subagent-explore' }))
+  assert.notEqual(h1, sessionScope('acct2', 'smart', 'prompt v1 with ts=1', null, { scopeHint: 'main-agent' }), 'identity still isolates')
+  assert.notEqual(h1, sessionScope('acct1', 'fast', 'prompt v1 with ts=1', null, { scopeHint: 'main-agent' }), 'agentMode still isolates')
+  assert.notEqual(h1, sessionScope('acct1', 'smart', 'main-agent', null), 'hint namespace must not collide with raw systemText')
+  assert.equal(
+    sessionScope('acct1', 'smart', 'sys', null, { scopeHint: '   ' }),
+    sessionScope('acct1', 'smart', 'sys', null),
+    'blank scopeHint must fall back to strict systemText hashing',
+  )
+  const longPrefix = 'workspace/'.repeat(30)
+  assert.notEqual(
+    sessionScope('acct1', 'smart', 'sys', null, { scopeHint: `${longPrefix}:main` }),
+    sessionScope('acct1', 'smart', 'sys', null, { scopeHint: `${longPrefix}:subagent` }),
+    'long scopeHints sharing a >256-char prefix must not collide',
+  )
+  assert.equal(
+    sessionScope('acct1', 'smart', 'sys', null, { scopeHint: `${' '.repeat(260)}main-agent` }),
+    h1,
+    'leading whitespace beyond 256 chars must still normalize to the same hint',
+  )
+})
+
+test('header extractors and normalizeSessionKey enforce precedence, trimming, and collision-free long keys', () => {
+  const fromObj = (obj) => (name) => obj[name]
+  assert.equal(sessionKeyFromHeaders(fromObj({ 'x-magpie-session': '  ', 'x-session-id': ' s2 ', 'x-thread-id': 's3' })), 's2')
+  assert.equal(sessionKeyFromHeaders(fromObj({ 'x-magpie-session': [' ', 's1'] })), 's1')
+  assert.equal(sessionKeyFromHeaders(fromObj({ 'x-magpie-session': '   ' })), undefined)
+
+  assert.equal(scopeHintFromHeaders(fromObj({ 'x-magpie-scope': 'main', 'x-quick-scope': 'alt' })), 'main')
+  assert.equal(scopeHintFromHeaders(fromObj({ 'x-magpie-scope': '  ', 'x-quick-scope': ' alt ' })), 'alt')
+  assert.equal(scopeHintFromHeaders(fromObj({ 'x-quick-scope': ['', 'sub'] })), 'sub')
+  assert.equal(scopeHintFromHeaders(fromObj({})), undefined)
+
+  assert.equal(normalizeSessionKey('   '), '')
+  assert.equal(normalizeSessionKey('  chat-1  '), 'chat-1')
+  const k128 = 'k'.repeat(128)
+  assert.equal(normalizeSessionKey(k128), k128)
+  const longA = normalizeSessionKey(`${k128}-a`)
+  const longB = normalizeSessionKey(`${k128}-b`)
+  assert.notEqual(longA, longB, 'long session keys with shared 128-char prefix must not collide')
+  assert.ok(longA.startsWith('h:') && longA.length <= 128)
 })

@@ -32,6 +32,8 @@
  *   sessionReuse continue Quick threads across turns (default true)
  *   sessionTtlMs forget a cached thread state after this long unused (default 86400000 = 24h)
  *   sessionMax   at most this many cached thread states (default 200)
+ *   scopeStripPatterns opt-in list of regex strings/RegExps stripped from systemText ONLY when hashing sessionScope (keeps thread reuse across volatile timestamps/git-status without changing the prompt sent upstream)
+ *   scopeHint    opt-in stable prompt/agent scope identity used instead of hashing systemText (prefer per-request x-magpie-scope or x-quick-scope headers when subagents share a gateway/session; a static scopeHint merges all prompts under one scope)
  *   sessionDir   where OAuth sessions are stored (default: platform config dir)
  *   oauthPort    fixed localhost callback port for OAuth login (default: free port)
  *   oauthTimeoutMs how long to wait for the browser login (default 600000)
@@ -55,7 +57,9 @@ import path from 'node:path'
 import { randomUUID } from 'node:crypto'
 import { createOutpostManager } from './lib/outpost.mjs'
 import { handleChatCompletions, handleModels } from './lib/handler.mjs'
-import { createSessionStore, SESSION_DEFAULTS } from './lib/sessions.mjs'
+import {
+  createSessionStore, SESSION_DEFAULTS, sessionKeyFromHeaders, scopeHintFromHeaders,
+} from './lib/sessions.mjs'
 import { MODELS } from './lib/translate.mjs'
 import {
   createSessionStore as createOAuthStore, createDirectBackend,
@@ -148,14 +152,13 @@ function makeFetch(outpostMgr, opts, sessions) {
     // magpie stamps every request of a chat session with x-magpie-session;
     // other agents (pi) send their own affinity headers. Captured for the
     // session-keyed thread-reuse fallback.
-    const sessionKey = ['x-magpie-session', 'session_id', 'x-session-id', 'x-session-affinity', 'x-client-request-id', 'x-thread-id', 'x-conversation-id']
-      .map((n) => headerOf(input, init, n))
-      .find((v) => typeof v === 'string' && v.trim())
+    const sessionKey = sessionKeyFromHeaders((n) => headerOf(input, init, n))
+    const scopeHint = scopeHintFromHeaders((n) => headerOf(input, init, n))
     return handleChatCompletions({
       body,
       outpostMgr,
       sessions,
-      options: { ...opts, identity, sessionKey },
+      options: { ...opts, identity, ...(sessionKey ? { sessionKey } : {}), ...(scopeHint ? { scopeHint } : {}) },
       effortHeader: headerOf(input, init, 'x-magpie-effort'),
       signal: init?.signal ?? input?.signal,
     })

@@ -11,12 +11,33 @@
 //   QUICK_AGENT_ZIP=…                   # explicit resources/agent.zip to extract
 //   QUICK_SESSION_REUSE=0               # send every request on a fresh Quick thread
 //   QUICK_SESSION_TTL_MS=1800000  QUICK_SESSION_MAX=200
+//   QUICK_SCOPE_STRIP_PATTERNS=…        # opt-in regex (or JSON string array) stripped from systemText when hashing sessionScope
+//   QUICK_SCOPE_HINT=…                  # opt-in static scope hint (prefer per-request x-magpie-scope / x-quick-scope headers if subagents share the proxy)
 import { createServer } from 'node:http'
 import { fileURLToPath } from 'node:url'
 import { resolve } from 'node:path'
 import { handleChatCompletions, handleModels } from '../lib/handler.mjs'
 import { createOutpostManager } from '../lib/outpost.mjs'
-import { createSessionStore, SESSION_DEFAULTS } from '../lib/sessions.mjs'
+import {
+  createSessionStore, SESSION_DEFAULTS, sessionKeyFromHeaders, scopeHintFromHeaders,
+} from '../lib/sessions.mjs'
+
+export function parseScopeStripPatternsEnv(raw) {
+  if (typeof raw !== 'string') return undefined
+  const s = raw.trim()
+  if (!s) return undefined
+  if (s.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(s)
+      // Only treat `[...]` as a JSON pattern list when empty or containing at
+      // least one string so regex character classes like `[0]` stay a pattern.
+      if (Array.isArray(parsed) && (parsed.length === 0 || parsed.some((x) => typeof x === 'string'))) {
+        return parsed
+      }
+    } catch {}
+  }
+  return [s]
+}
 
 export function createProxyServer({ options = {}, token = '', outpostMgr, sessions } = {}) {
   return createServer(async (req, res) => {
@@ -46,7 +67,12 @@ export function createProxyServer({ options = {}, token = '', outpostMgr, sessio
           res.writeHead(400, { 'content-type': 'application/json' })
           return res.end(JSON.stringify({ error: { message: 'request body must be JSON', type: 'invalid_request_error' } }))
         }
-        out = await handleChatCompletions({ body, outpostMgr, options, signal: ac.signal, sessions })
+        const sessionKey = sessionKeyFromHeaders((n) => req.headers[n])
+        const scopeHint = scopeHintFromHeaders((n) => req.headers[n])
+        const reqOpts = (sessionKey || scopeHint)
+          ? { ...options, ...(sessionKey ? { sessionKey } : {}), ...(scopeHint ? { scopeHint } : {}) }
+          : options
+        out = await handleChatCompletions({ body, outpostMgr, options: reqOpts, signal: ac.signal, sessions })
       } else {
         res.writeHead(404, { 'content-type': 'application/json' })
         return res.end(JSON.stringify({ error: { message: `not found: ${req.method} ${path}`, type: 'invalid_request_error' } }))
@@ -79,6 +105,9 @@ if (isMain) {
   // uploads the file as a thread attachment.
   if (/^(1|true|on|yes)$/i.test(process.env.QUICK_CLIP_ARCHIVE ?? '')) options.clipArchive = true
   if (/^(1|true|on|yes)$/i.test(process.env.QUICK_CLIP_ARCHIVE_UPLOAD ?? '')) options.clipArchiveUpload = true
+  if (process.env.QUICK_SCOPE_HINT?.trim()) options.scopeHint = process.env.QUICK_SCOPE_HINT.trim()
+  const stripPatterns = parseScopeStripPatternsEnv(process.env.QUICK_SCOPE_STRIP_PATTERNS)
+  if (stripPatterns) options.scopeStripPatterns = stripPatterns
   const reuse = !/^(0|false|off|no)$/i.test(process.env.QUICK_SESSION_REUSE ?? '')
   const sessions = reuse
     ? createSessionStore({

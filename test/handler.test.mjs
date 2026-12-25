@@ -3720,3 +3720,261 @@ test('a long reasoning-only cutoff with no continuation left fails as a non-retr
     await f.close()
   }
 })
+
+test('volatile system prompt still breaks thread reuse by default, and resumes across all tiers with scopeStripPatterns', async () => {
+  const stripPatterns = ['Current time:[^\\n]*', '/<git-status>[\\s\\S]*?<\\/git-status>/']
+  const mainSys = (ts, git) => `You are the main coding agent.\nCurrent time: ${ts}\n<git-status>${git}</git-status>`
+  const subSys = (ts) => `You are a read-only subagent.\nCurrent time: ${ts}`
+
+  // 1. Default strict behavior: volatile timestamp forces a new thread
+  {
+    const sessions = createSessionStore()
+    fake.state.userMessages.length = 0
+    const send = (sys, msgs) => handleChatCompletions({
+      body: { model: 'smart', messages: [{ role: 'system', content: sys }, ...msgs] },
+      outpostMgr, sessions, options: { toolConvention: 'tag', identity: 'scope-default', sessionKey: 's-default', log: () => {} },
+    })
+    const r1 = await (await send(mainSys('10:00:00', 'clean'), [{ role: 'user', content: 'turn 1' }])).json()
+    const r2 = await (await send(mainSys('10:00:05', 'dirty'), [
+      { role: 'user', content: 'turn 1' },
+      r1.choices[0].message,
+      { role: 'user', content: 'turn 2' },
+    ])).json()
+    assert.ok(r2.choices[0].message.content)
+    assert.notEqual(fake.state.userMessages[0].threadId, fake.state.userMessages[1].threadId, 'default scope must remain strict')
+  }
+
+  // 2. Opt-in scopeStripPatterns WITHOUT sessionKey: verifies Tier 1 (strict prefix chain)
+  //    and Tier 2 (fuzzy anchor) genuinely match on their own, while the upstream
+  //    custom_prompt keeps the real per-turn timestamp intact.
+  {
+    const sessions = createSessionStore()
+    fake.state.userMessages.length = 0
+    const send = (sys, msgs) => handleChatCompletions({
+      body: { model: 'smart', messages: [{ role: 'system', content: sys }, ...msgs] },
+      outpostMgr, sessions, options: {
+        toolConvention: 'tag', identity: 'scope-strip-content', scopeStripPatterns: stripPatterns, log: () => {},
+      },
+    })
+    // Turn 1
+    const r1 = await (await send(mainSys('10:00:00', 'clean'), [{ role: 'user', content: 'turn 1' }])).json()
+    const tid1 = fake.state.userMessages[0].threadId
+    // Turn 2: strict prefix chain reuse despite changed timestamp + git status
+    const r2 = await (await send(mainSys('10:01:00', 'M a.js'), [
+      { role: 'user', content: 'turn 1' },
+      r1.choices[0].message,
+      { role: 'user', content: 'turn 2' },
+    ])).json()
+    assert.equal(fake.state.userMessages[1].threadId, tid1, 'strict prefix chain must reuse thread')
+    assert.ok(fake.state.userMessages[1].payload.custom_prompt.includes('Current time: 10:01:00'), 'upstream prompt must keep real timestamp')
+    // Turn 3: strict prefix chain builds enough history so turn 1 sits outside the 3-message tail window
+    const r3 = await (await send(mainSys('10:02:00', 'M b.js'), [
+      { role: 'user', content: 'turn 1' },
+      r1.choices[0].message,
+      { role: 'user', content: 'turn 2' },
+      r2.choices[0].message,
+      { role: 'user', content: 'turn 3' },
+    ])).json()
+    assert.equal(fake.state.userMessages[2].threadId, tid1, 'turn 3 strict prefix chain must reuse thread')
+    // Turn 4: fuzzy anchor reuse (turn 1 pruned/rewritten, last 3 msgs + reply r3 intact, NO sessionKey)
+    await (await send(mainSys('10:03:00', 'M c.js'), [
+      { role: 'user', content: 'turn 1 (compacted)' },
+      r1.choices[0].message,
+      { role: 'user', content: 'turn 2' },
+      r2.choices[0].message,
+      { role: 'user', content: 'turn 3' },
+      r3.choices[0].message,
+      { role: 'user', content: 'turn 4' },
+    ])).json()
+    assert.equal(fake.state.userMessages[3].threadId, tid1, 'fuzzy anchor must reuse thread without sessionKey')
+    assert.equal(fake.state.userMessages[3].payload.text, 'turn 4', 'fuzzy reuse must send only the delta')
+  }
+
+  // 3. Opt-in scopeStripPatterns WITH sessionKey: verifies Tier 3 (sessionKey fallback)
+  //    resumes after full rewrite, while a multi-turn subagent under the same sessionKey
+  //    stays isolated on its own thread.
+  {
+    const sessions = createSessionStore()
+    fake.state.userMessages.length = 0
+    const send = (sys, msgs) => handleChatCompletions({
+      body: { model: 'smart', messages: [{ role: 'system', content: sys }, ...msgs] },
+      outpostMgr, sessions, options: {
+        toolConvention: 'tag', identity: 'scope-strip-sess', sessionKey: 's-strip', scopeStripPatterns: stripPatterns, log: () => {},
+      },
+    })
+    await (await send(mainSys('10:00:00', 'clean'), [{ role: 'user', content: 'turn 1' }])).json()
+    const tid1 = fake.state.userMessages[0].threadId
+    await (await send(mainSys('10:03:00', 'M c.js'), [
+      { role: 'user', content: 'compacted summary of turns 1-3' },
+      { role: 'assistant', content: 'rewritten summary reply' },
+      { role: 'user', content: 'turn 4' },
+    ])).json()
+    assert.equal(fake.state.userMessages[1].threadId, tid1, 'sessionKey fallback must reuse thread')
+    // Multi-turn subagent (has an assistant message, so Tier 3 lookup runs) with a distinct
+    // static system prompt must NOT reuse tid1 despite sharing the same sessionKey.
+    await (await send(subSys('10:03:05'), [
+      { role: 'user', content: 'inspect file' },
+      { role: 'assistant', content: 'subagent initial note' },
+      { role: 'user', content: 'summarize' },
+    ])).json()
+    assert.notEqual(fake.state.userMessages[2].threadId, tid1, 'multi-turn subagent must remain isolated on its own thread')
+  }
+})
+
+test('scopeStripPatterns stabilizes default jsonMode tool sessions while preserving real upstream instructions', async () => {
+  const f = await startFakeQuick({
+    script: (p) => {
+      if (p.text.includes('read a.txt')) {
+        return [{ type: 'message_complete', payload: { text: '```json\n{"status":"need_tool","calls":[{"name":"Read","input":{"path":"a.txt"}}]}\n```' } }]
+      }
+      return [{ type: 'message_complete', payload: { text: 'done' } }]
+    },
+  })
+  const mgr = {
+    ensure: async () => ({
+      outpostId: async () => 'outpost-json-scope',
+      session: async () => ({ ws_host: f.wsHost, id_token: 'tok', actor_arn: 'arn:json', usable_until: Math.floor(Date.now() / 1000) + 600 }),
+    }),
+  }
+  try {
+    const sessions = createSessionStore()
+    const tools = [{ type: 'function', function: { name: 'Read', description: 'Read a file', parameters: { type: 'object', properties: { path: { type: 'string' } }, required: ['path'] } } }]
+    const sys = (ts) => `Working directory: /repo\n<user_instructions>Keep concise.\nCurrent time: ${ts}</user_instructions>`
+    const send = (ts, messages) => handleChatCompletions({
+      body: { model: 'smart', tools, messages: [{ role: 'system', content: sys(ts) }, ...messages] },
+      outpostMgr: mgr, sessions,
+      options: { identity: 'json-scope', sessionKey: 'json-sess', scopeStripPatterns: ['Current time:[^\\n]*'], log: () => {} },
+    })
+    const r1 = await (await send('10:00:00', [{ role: 'user', content: 'read a.txt' }])).json()
+    const tid1 = f.state.userMessages[0].threadId
+    const call = r1.choices[0].message.tool_calls?.[0]
+    assert.ok(call?.id, 'jsonMode should emit a tool call')
+    // Compacted follow-up answering the tool call with a changed timestamp hits Tier 3 on tid1
+    const r2 = await (await send('10:01:00', [
+      { role: 'user', content: 'compacted summary' },
+      { role: 'assistant', content: 'rewritten call turn' },
+      { role: 'tool', tool_call_id: call.id, content: 'file body' },
+    ])).json()
+    assert.equal(r2.choices[0].message.content, 'done')
+    assert.equal(f.state.userMessages[1].threadId, tid1, 'jsonMode thread must reuse across volatile timestamp')
+    assert.ok(f.state.userMessages[1].payload.custom_prompt.includes('Current time: 10:01:00'), 'upstream jsonMode prompt must keep real timestamp')
+  } finally {
+    await f.close()
+  }
+})
+
+test('scopeHint stabilizes thread reuse across volatile prompts and isolates different hints under one sessionKey', async () => {
+  const sessions = createSessionStore()
+  fake.state.userMessages.length = 0
+  const longBase = 'tenant/workspace/'.repeat(18)
+  const mainHint = `${longBase}agent:main`
+  const subHint = `${longBase}agent:sub`
+  const send = (sys, msgs, scopeHint) => handleChatCompletions({
+    body: { model: 'smart', messages: [{ role: 'system', content: sys }, ...msgs] },
+    outpostMgr, sessions, options: {
+      toolConvention: 'tag', identity: 'scope-hint-acct', sessionKey: 'shared-gw-sess', scopeHint, log: () => {},
+    },
+  })
+  const r1 = await (await send('Main agent @ 10:00:00', [{ role: 'user', content: 'hello' }], mainHint)).json()
+  const mainTid = fake.state.userMessages[0].threadId
+  // Multi-turn subagent with a different >256-char scopeHint sharing the same prefix and sessionKey gets its own thread
+  await (await send('Subagent @ 10:00:01', [
+    { role: 'user', content: 'check' },
+    { role: 'assistant', content: 'checking' },
+    { role: 'user', content: 'report' },
+  ], subHint)).json()
+  const subTid = fake.state.userMessages[1].threadId
+  assert.notEqual(subTid, mainTid)
+  // Main agent continues with a completely changed system prompt but same scopeHint
+  await (await send('Main agent @ 10:05:00 with new git status', [
+    { role: 'user', content: 'hello' },
+    r1.choices[0].message,
+    { role: 'user', content: 'follow up' },
+  ], mainHint)).json()
+  assert.equal(fake.state.userMessages[2].threadId, mainTid)
+  assert.ok(fake.state.userMessages[2].payload.custom_prompt.includes('10:05:00'))
+})
+
+test('plugin makeFetch forwards x-magpie-scope / x-quick-scope with precedence and honors scopeStripPatterns', async () => {
+  const { _internal } = await import('../index.mjs')
+  const sessions = createSessionStore()
+  fake.state.userMessages.length = 0
+  const quickFetch = _internal.makeFetch(outpostMgr, {
+    toolConvention: 'tag', identityKey: 'plugin-scope', scopeHint: 'default-agent', log: () => {},
+  }, sessions)
+  const post = (headers, messages) => quickFetch('https://quick.aws.com/magpie-aws-quick/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', ...headers },
+    body: JSON.stringify({ model: 'smart', messages }),
+  })
+  // x-magpie-scope takes precedence over x-quick-scope and opts.scopeHint
+  const r1 = await (await post(
+    { 'x-magpie-session': 'p-sess', 'x-magpie-scope': 'main', 'x-quick-scope': 'fallback' },
+    [{ role: 'system', content: 'sys ts=1' }, { role: 'user', content: 'hi' }],
+  )).json()
+  const tidMain = fake.state.userMessages[0].threadId
+  // Blank x-magpie-scope falls through to x-quick-scope; matching 'main' reuses tidMain
+  await (await post(
+    { 'x-magpie-session': 'p-sess', 'x-magpie-scope': '   ', 'x-quick-scope': 'main' },
+    [{ role: 'system', content: 'sys ts=2' }, { role: 'user', content: 'hi' }, r1.choices[0].message, { role: 'user', content: 'next' }],
+  )).json()
+  assert.equal(fake.state.userMessages[1].threadId, tidMain)
+  // Missing scope headers fall back to opts.scopeHint ('default-agent'), isolated from 'main'
+  await (await post(
+    { 'x-magpie-session': 'p-sess' },
+    [{ role: 'system', content: 'sys ts=3' }, { role: 'user', content: 'a' }, { role: 'assistant', content: 'b' }, { role: 'user', content: 'c' }],
+  )).json()
+  assert.notEqual(fake.state.userMessages[2].threadId, tidMain)
+})
+
+test('createProxyServer forwards scope/session headers and parseScopeStripPatternsEnv handles edge cases', async () => {
+  const { createProxyServer, parseScopeStripPatternsEnv } = await import('../bin/serve.mjs')
+
+  assert.equal(parseScopeStripPatternsEnv(undefined), undefined)
+  assert.equal(parseScopeStripPatternsEnv('   '), undefined)
+  assert.deepEqual(parseScopeStripPatternsEnv('Current time:[^\\n]*'), ['Current time:[^\\n]*'])
+  assert.deepEqual(parseScopeStripPatternsEnv('["a","b"]'), ['a', 'b'])
+  assert.deepEqual(parseScopeStripPatternsEnv('[0]'), ['[0]'])
+  assert.deepEqual(parseScopeStripPatternsEnv('[0-9]{4}'), ['[0-9]{4}'])
+  assert.deepEqual(parseScopeStripPatternsEnv('"quoted"'), ['"quoted"'])
+  assert.deepEqual(parseScopeStripPatternsEnv('{}'), ['{}'])
+
+  const sessions = createSessionStore()
+  fake.state.userMessages.length = 0
+  const srv = createProxyServer({ options: { toolConvention: 'tag', identity: 'proxy-scope', scopeHint: 'default', log: () => {} }, outpostMgr, sessions })
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve))
+  try {
+    const port = srv.address().port
+    const post = (headers, messages) => fetch(`http://127.0.0.1:${port}/v1/chat/completions`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ model: 'smart', messages }),
+    })
+    const r1 = await (await post(
+      { 'x-magpie-session': 'gw-1', 'x-magpie-scope': 'main', 'x-quick-scope': 'ignored' },
+      [{ role: 'system', content: 'sys ts=1' }, { role: 'user', content: 'hi' }],
+    )).json()
+    const tid1 = fake.state.userMessages[0].threadId
+    // Blank x-magpie-scope falls through to x-quick-scope
+    await (await post(
+      { 'x-magpie-session': 'gw-1', 'x-magpie-scope': '  ', 'x-quick-scope': 'main' },
+      [{ role: 'system', content: 'sys ts=2' }, { role: 'user', content: 'hi' }, r1.choices[0].message, { role: 'user', content: 'next' }],
+    )).json()
+    assert.equal(fake.state.userMessages[1].threadId, tid1)
+    // Multi-turn subagent under same x-magpie-session with distinct x-magpie-scope stays isolated
+    await (await post(
+      { 'x-magpie-session': 'gw-1', 'x-magpie-scope': 'subagent' },
+      [{ role: 'system', content: 'sys ts=3' }, { role: 'user', content: 's1' }, { role: 'assistant', content: 's2' }, { role: 'user', content: 'subtask' }],
+    )).json()
+    assert.notEqual(fake.state.userMessages[2].threadId, tid1)
+    // Missing header falls back to options.scopeHint ('default'), distinct from 'main' and 'subagent'
+    await (await post(
+      { 'x-magpie-session': 'gw-1' },
+      [{ role: 'system', content: 'sys ts=4' }, { role: 'user', content: 'd1' }, { role: 'assistant', content: 'd2' }, { role: 'user', content: 'd3' }],
+    )).json()
+    assert.notEqual(fake.state.userMessages[3].threadId, tid1)
+    assert.notEqual(fake.state.userMessages[3].threadId, fake.state.userMessages[2].threadId)
+  } finally {
+    await new Promise((resolve) => srv.close(resolve))
+  }
+})
