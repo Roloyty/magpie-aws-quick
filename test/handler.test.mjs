@@ -3,7 +3,7 @@ import assert from 'node:assert/strict'
 import { startFakeQuick, defaultScript } from './helpers/fake-quick.mjs'
 import { PLAIN_TEXT_NOTE, TOOLS_STILL_APPLY, INVALID_CALL_TOOL, clientWebSearchNote, handleChatCompletions, handleModels, resetInstrUploadBackoffForTest } from '../lib/handler.mjs'
 import { createHash } from 'node:crypto'
-import { extractUserInstructionsFull } from '../lib/tools.mjs'
+import { buildHonestJsonPrompt, extractUserInstructionsFull } from '../lib/tools.mjs'
 import { createSessionStore } from '../lib/sessions.mjs'
 import { byteLen, frameBytes, UPSTREAM_TEXT_LIMIT } from '../lib/translate.mjs'
 import { OutpostError } from '../lib/outpost.mjs'
@@ -683,6 +683,122 @@ test('splitContext falls back to compact tool signatures when the tool list crow
     const { payload, threadId } = server.state.userMessages.at(-1)
     assert.ok(frameBytes(threadId, payload) <= UPSTREAM_TEXT_LIMIT)
     assert.ok(tools.every(tool => payload.custom_prompt.includes(`${tool.name}(flag_0!: boolean`)))
+  } finally { await server.close() }
+})
+
+test('jsonMode without splitContext falls back to compact tool signatures when the tool list exceeds SYSTEM_PROMPT_RESERVE', async () => {
+  const properties = Object.fromEntries(Array.from({ length: 20 }, (_, index) => [`flag_${index}`, { type: 'boolean' }]))
+  const tools = Array.from({ length: 60 }, (_, index) => ({ name: `mcp__local__query_${index}`, parameters: { type: 'object', properties, required: ['flag_0'] } }))
+  const server = await startFakeQuick({ script: acknowledge })
+  try {
+    const response = await handleChatCompletions({
+      body: { model: 'smart', tools, messages: [{ role: 'user', content: 'inspect' }] },
+      options: { toolConvention: 'json' }, outpostMgr: fakeMgr(server),
+    })
+    assert.equal(response.status, 200)
+    const { payload, threadId } = server.state.userMessages.at(-1)
+    assert.ok(frameBytes(threadId, payload) <= UPSTREAM_TEXT_LIMIT)
+    assert.ok(payload.custom_prompt.includes('Parameter markers: ! required, ? optional.'))
+    assert.ok(tools.every(tool => payload.custom_prompt.includes(`${tool.name}(flag_0!: boolean`)))
+  } finally { await server.close() }
+})
+
+test('jsonMode counts userPrefs when deciding whether to fall back to compact tool signatures', async () => {
+  const properties = Object.fromEntries(Array.from({ length: 16 }, (_, index) => [`opt_${index}`, { type: 'string' }]))
+  const tools = Array.from({ length: 42 }, (_, index) => ({ name: `mcp__prefs__tool_${index}`, description: 'helper', parameters: { type: 'object', properties, required: ['opt_0'] } }))
+  const prefs = `<user_instructions>\n${'P'.repeat(11 * 1024)}\nPREF_TAIL_MARKER\n</user_instructions>`
+  const userText = 'U'.repeat(24 * 1024)
+  const server = await startFakeQuick({ script: acknowledge })
+  try {
+    const response = await handleChatCompletions({
+      body: { model: 'smart', tools, messages: [{ role: 'system', content: prefs }, { role: 'user', content: userText }] },
+      options: { toolConvention: 'json' }, outpostMgr: fakeMgr(server),
+    })
+    assert.equal(response.status, 200)
+    const { payload, threadId } = server.state.userMessages.at(-1)
+    assert.ok(frameBytes(threadId, payload) <= UPSTREAM_TEXT_LIMIT)
+    assert.ok(payload.custom_prompt.includes('Parameter markers: ! required, ? optional.'), 'full prompt with userPrefs > 32KB must degrade to compact')
+    assert.ok(tools.every(tool => payload.custom_prompt.includes(`${tool.name}(opt_0!: string`)))
+    assert.ok(payload.custom_prompt.includes('PREF_TAIL_MARKER'), 'userPrefs tail must survive without clipping')
+  } finally { await server.close() }
+})
+
+test('jsonMode degrades to compact when JSON-escaped wire bytes exceed SYSTEM_PROMPT_RESERVE even if raw UTF-8 fits', async () => {
+  const properties = Object.fromEntries(Array.from({ length: 18 }, (_, index) => [`param_${index}`, { type: 'string' }]))
+  const tools = Array.from({ length: 46 }, (_, index) => ({ name: `mcp__wire__tool_${index}`, description: 'Run a helper action', parameters: { type: 'object', properties, required: ['param_0'] } }))
+  const rawFull = buildHonestJsonPrompt(tools, '', [], { prefsBudget: 0 })
+  assert.ok(byteLen(rawFull) <= 32 * 1024, 'precondition: raw UTF-8 prompt fits within 32KB')
+  assert.ok(byteLen(JSON.stringify(rawFull)) - 2 > 32 * 1024, 'precondition: JSON-escaped prompt exceeds 32KB')
+  const server = await startFakeQuick({ script: acknowledge })
+  try {
+    const response = await handleChatCompletions({
+      body: { model: 'smart', tools, messages: [{ role: 'user', content: 'Q'.repeat(28 * 1024) }] },
+      options: { toolConvention: 'json' }, outpostMgr: fakeMgr(server),
+    })
+    assert.equal(response.status, 200)
+    const { payload, threadId } = server.state.userMessages.at(-1)
+    assert.ok(frameBytes(threadId, payload) <= UPSTREAM_TEXT_LIMIT)
+    assert.ok(payload.custom_prompt.includes('Parameter markers: ! required, ? optional.'))
+    assert.ok(tools.every(tool => payload.custom_prompt.includes(`${tool.name}(param_0!: string`)), 'no tail tools clipped by setInstructions')
+  } finally { await server.close() }
+})
+
+test('jsonMode recomputes prefsBudget after compact fallback so freed reserve keeps >12KB userPrefs intact', async () => {
+  const properties = Object.fromEntries(Array.from({ length: 14 }, (_, index) => [`arg_${index}`, { type: 'string' }]))
+  const tools = Array.from({ length: 50 }, (_, index) => ({ name: `mcp__reclaim__tool_${index}`, description: 'helper', parameters: { type: 'object', properties, required: ['arg_0'] } }))
+  const prefs = `<user_instructions>\n${'P'.repeat(14 * 1024)}\nRECLAIMED_TAIL_MARKER\n</user_instructions>`
+  const server = await startFakeQuick({ script: smallAnswerScript })
+  try {
+    const response = await handleChatCompletions({
+      body: { model: 'smart', stream: true, tools, messages: [{ role: 'system', content: prefs }, { role: 'user', content: 'inspect' }] },
+      options: { toolConvention: 'json', identity: 'compact-reclaim-acct', log: () => {} }, outpostMgr: fakeMgr(server),
+    })
+    assert.equal(response.status, 200)
+    const full = (await readSse(response)).filter((e) => e.choices?.[0]?.delta?.content).map((c) => c.choices[0].delta.content).join('')
+    const { payload, threadId } = server.state.userMessages.at(-1)
+    assert.ok(frameBytes(threadId, payload) <= UPSTREAM_TEXT_LIMIT)
+    assert.ok(payload.custom_prompt.includes('Parameter markers: ! required, ? optional.'))
+    assert.ok(payload.custom_prompt.includes('RECLAIMED_TAIL_MARKER'), 'userPrefs > 12KB survives using space freed by compact')
+    assert.ok(full.includes('工具定义已精简'), 'tools trim category reported')
+    assert.ok(!full.includes('系统提示词末尾裁掉约'), 'no false system clip note when reclaimed budget fits full userPrefs')
+  } finally { await server.close() }
+})
+
+test('jsonMode bounds bonus prefsBudget by escapedBytes so heavy-escape userPrefs do not falsely degrade small toolsets', async () => {
+  const tools = [fnTool('Read')]
+  const heavyPrefs = `<user_instructions>\n${'"quoted_rule"\n'.repeat(3000)}</user_instructions>`
+  const server = await startFakeQuick({ script: smallAnswerScript })
+  try {
+    const response = await handleChatCompletions({
+      body: { model: 'smart', stream: true, tools, messages: [{ role: 'system', content: heavyPrefs }, { role: 'user', content: 'hi' }] },
+      options: { toolConvention: 'json', identity: 'heavy-escape-prefs-acct', log: () => {} }, outpostMgr: fakeMgr(server),
+    })
+    assert.equal(response.status, 200)
+    const full = (await readSse(response)).filter((e) => e.choices?.[0]?.delta?.content).map((c) => c.choices[0].delta.content).join('')
+    const { payload, threadId } = server.state.userMessages.at(-1)
+    assert.ok(frameBytes(threadId, payload) <= UPSTREAM_TEXT_LIMIT)
+    assert.ok(!payload.custom_prompt.includes('Parameter markers: ! required, ? optional.'), 'small toolset must stay in full schema mode')
+    assert.ok(!full.includes('工具定义已精简'), 'must not report tools trimmed')
+    assert.ok(full.includes('系统提示词末尾裁掉约'), 'oversized userPrefs clip is still reported')
+  } finally { await server.close() }
+})
+
+test('jsonMode reports system clip note when even compact tool list is clipped by setInstructions without userPrefs', async () => {
+  const properties = Object.fromEntries(Array.from({ length: 20 }, (_, index) => [`field_${index}`, { type: 'string' }]))
+  const tools = Array.from({ length: 140 }, (_, index) => ({ name: `mcp__huge__tool_${index}`, description: 'A tool with many parameters', parameters: { type: 'object', properties, required: ['field_0'] } }))
+  const server = await startFakeQuick({ script: smallAnswerScript })
+  try {
+    const response = await handleChatCompletions({
+      body: { model: 'smart', stream: true, tools, messages: [{ role: 'user', content: 'H'.repeat(24 * 1024) }] },
+      options: { toolConvention: 'json', identity: 'huge-compact-clip-acct', log: () => {} }, outpostMgr: fakeMgr(server),
+    })
+    assert.equal(response.status, 200)
+    const full = (await readSse(response)).filter((e) => e.choices?.[0]?.delta?.content).map((c) => c.choices[0].delta.content).join('')
+    const { payload, threadId } = server.state.userMessages.at(-1)
+    assert.ok(frameBytes(threadId, payload) <= UPSTREAM_TEXT_LIMIT)
+    assert.ok(payload.custom_prompt.includes('Parameter markers: ! required, ? optional.'))
+    assert.ok(full.includes('工具定义已精简'), 'tools category reported')
+    assert.ok(full.includes('系统提示词末尾裁掉约'), 'setInstructions clip is reported even without userPrefs')
   } finally { await server.close() }
 })
 
