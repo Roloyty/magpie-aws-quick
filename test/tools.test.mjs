@@ -776,3 +776,47 @@ test('honest JSON parser: a backtick-quoted <tool_call> in prose stays text, rea
   const ticked = run(['`<tool_call>{"name":"Read","arguments":{"file_path":"b.txt"}}</tool_call>'])
   assert.equal(ticked.calls.length, 1, 'an opening backtick alone does not make a real call literal')
 })
+
+test('buildHonestJsonPrompt caps per-tool schema by UTF-8 bytes, not UTF-16 length', () => {
+  const makeTool = (cjkCount, asciiPad) => ({
+    name: 'cjk_tool',
+    description: 'tool with multibyte schema enum values',
+    parameters: {
+      type: 'object',
+      properties: {
+        field_0: { type: 'string', enum: ['中'.repeat(cjkCount) + 'a'.repeat(asciiPad)] },
+        field_1: { type: 'string' },
+      },
+      required: ['field_0'],
+    },
+  })
+  const schemaOf = (tool) => {
+    const prompt = buildHonestJsonPrompt([tool], '', [])
+    const line = prompt.split('\n').find((l) => l.startsWith('- cjk_tool:'))
+    assert.ok(line, 'cjk_tool line present')
+    return JSON.parse(line.split('input_schema: ')[1])
+  }
+
+  const baseBytes = Buffer.byteLength(JSON.stringify(slimSchema(makeTool(0, 0).parameters)), 'utf8')
+  const cjkCount = 600 // 1800 UTF-8 bytes, 600 UTF-16 code units
+  const atCapPad = 2048 - baseBytes - cjkCount * 3
+
+  // Exact 2048 UTF-8 bytes stays intact.
+  const atCap = makeTool(cjkCount, atCapPad)
+  const atCapJson = JSON.stringify(slimSchema(atCap.parameters))
+  assert.equal(Buffer.byteLength(atCapJson, 'utf8'), 2048)
+  assert.ok(atCapJson.length < 2048, `expected UTF-16 length < 2048, got ${atCapJson.length}`)
+  const kept = schemaOf(atCap)
+  assert.ok(kept.properties?.field_0, 'schema at exactly 2048 UTF-8 bytes should remain intact')
+  assert.equal(kept.keys, undefined)
+
+  // 2049 UTF-8 bytes collapses even though UTF-16 length is well under 2048.
+  const overCap = makeTool(cjkCount, atCapPad + 1)
+  const overCapJson = JSON.stringify(slimSchema(overCap.parameters))
+  assert.equal(Buffer.byteLength(overCapJson, 'utf8'), 2049)
+  assert.ok(overCapJson.length < 2048, `expected UTF-16 length < 2048, got ${overCapJson.length}`)
+  const collapsed = schemaOf(overCap)
+  assert.deepEqual(collapsed.keys, ['field_0', 'field_1'])
+  assert.deepEqual(collapsed.required, ['field_0'])
+  assert.equal(collapsed.properties, undefined, 'oversized UTF-8 schema should collapse to keys summary')
+})
