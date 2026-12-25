@@ -7,6 +7,9 @@ import { buildHonestJsonPrompt, extractUserInstructionsFull } from '../lib/tools
 import { createSessionStore } from '../lib/sessions.mjs'
 import { byteLen, frameBytes, UPSTREAM_TEXT_LIMIT } from '../lib/translate.mjs'
 import { OutpostError } from '../lib/outpost.mjs'
+import { mkdtempSync, rmSync, readFileSync, readdirSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 
 let fake
 let outpostMgr
@@ -873,6 +876,95 @@ test('splitContext rebuilds an expired thread once but never replays an acknowle
         assert.equal(sessions.size, 0)
       }
     } finally { await server.close() }
+  }
+})
+
+test('hybrid: clipArchive + splitContext rebuilds a long conversation in one frame by archiving older history', async () => {
+  const clipRoot = mkdtempSync(path.join(tmpdir(), 'quick-hybrid-rebuild-short-'))
+  const prevDir = process.env.MAGPIE_QUICK_CLIP_DIR
+  process.env.MAGPIE_QUICK_CLIP_DIR = clipRoot
+  let attempts = 0
+  const server = await startFakeQuick({ script(payload) {
+    if (++attempts === 2) return [{ type: 'error', payload: { message: 'expired' } }]
+    return acknowledge(payload)
+  } })
+  try {
+    const sessions = createSessionStore()
+    const messages = [
+      { role: 'user', content: 'opening' },
+      ...Array.from({ length: 18 }, (_, i) => ({ role: 'assistant', content: `step ${i}: ` + 'M'.repeat(4000) })),
+    ]
+    const send = () => handleChatCompletions({
+      sessions, body: { messages, model: 'smart' },
+      options: { splitContext: true, clipArchive: true, sessionKey: 'test-hybrid-rebuild-short' }, outpostMgr: fakeMgr(server),
+    })
+    const first = await send()
+    assert.equal(first.status, 200)
+    messages.push((await first.json()).choices[0].message, { role: 'user', content: 'continue briefly' })
+    const second = await send()
+    assert.equal(second.status, 200)
+    const sent = server.state.userMessages
+    assert.equal(sent[0].threadId, sent[1].threadId, 'failed attempt runs on the original thread')
+    assert.notEqual(sent[1].threadId, sent[2].threadId, 'rebuild lands on a fresh thread id')
+    const rebuilt = sent.slice(2).map((m) => m.payload)
+    assert.equal(rebuilt.length, 1, 'rebuild must archive older history into one frame instead of emitting STORED-N ack rounds')
+    assert.ok(frameBytes(rebuilt[0].thread_id, rebuilt[0]) <= UPSTREAM_TEXT_LIMIT)
+    assert.match(rebuilt[0].text, /earlier message\(s\) omitted for transport size|Full text on disk:/)
+    assert.ok(rebuilt[0].text.includes('continue briefly'))
+    const files = readdirSync(path.join(clipRoot, 'threads')).filter((f) => f.endsWith('.md'))
+    assert.ok(files.length > 0, 'dropped older history must be archived to disk on rebuild')
+    const archived = files.map((f) => readFileSync(path.join(clipRoot, 'threads', f), 'utf8')).join('')
+    assert.ok(archived.includes('M'.repeat(4000)))
+  } finally {
+    await server.close()
+    if (prevDir === undefined) delete process.env.MAGPIE_QUICK_CLIP_DIR
+    else process.env.MAGPIE_QUICK_CLIP_DIR = prevDir
+    rmSync(clipRoot, { recursive: true, force: true })
+  }
+})
+
+test('hybrid: clipArchive + splitContext archives older history and fragments an oversized latest turn on rebuild', async () => {
+  const clipRoot = mkdtempSync(path.join(tmpdir(), 'quick-hybrid-retry-'))
+  const prevDir = process.env.MAGPIE_QUICK_CLIP_DIR
+  process.env.MAGPIE_QUICK_CLIP_DIR = clipRoot
+  let attempts = 0
+  const server = await startFakeQuick({ script(payload) {
+    if (++attempts === 2) return [{ type: 'error', payload: { message: 'expired' } }]
+    return acknowledge(payload)
+  } })
+  try {
+    const sessions = createSessionStore()
+    const messages = [
+      { role: 'user', content: 'opening' },
+      ...Array.from({ length: 15 }, (_, i) => ({ role: 'assistant', content: `step ${i}: ` + 'D'.repeat(4000) })),
+    ]
+    const send = () => handleChatCompletions({
+      sessions, body: { messages, model: 'smart' },
+      options: { splitContext: true, clipArchive: true, sessionKey: 'test-hybrid-retry' }, outpostMgr: fakeMgr(server),
+    })
+    const first = await send()
+    assert.equal(first.status, 200)
+    messages.push((await first.json()).choices[0].message, { role: 'user', content: 'F'.repeat(90000) })
+    const second = await send()
+    assert.equal(second.status, 200)
+    const sent = server.state.userMessages
+    assert.equal(sent[0].threadId, sent[1].threadId, 'failed attempt runs on the original thread')
+    assert.notEqual(sent[1].threadId, sent[2].threadId, 'rebuild lands on a fresh thread id')
+    const rebuilt = sent.slice(2).map((m) => m.payload)
+    assert.ok(rebuilt.length > 1, 'rebuilt oversized latest turn must fragment via STORED-N')
+    for (const frame of rebuilt) assert.ok(frameBytes(frame.thread_id, frame) <= UPSTREAM_TEXT_LIMIT)
+    const joined = rebuilt.map((f) => f.text).join('')
+    assert.match(joined, /earlier message\(s\) omitted for transport size|Full text on disk:/)
+    assert.ok(joined.includes('F'.repeat(200)), 'oversized latest turn reaches the model whole across fragments')
+    const files = readdirSync(path.join(clipRoot, 'threads')).filter((f) => f.endsWith('.md'))
+    assert.ok(files.length > 0, 'dropped older history must be archived to disk on rebuild')
+    const archived = files.map((f) => readFileSync(path.join(clipRoot, 'threads', f), 'utf8')).join('')
+    assert.ok(archived.includes('D'.repeat(4000)))
+  } finally {
+    await server.close()
+    if (prevDir === undefined) delete process.env.MAGPIE_QUICK_CLIP_DIR
+    else process.env.MAGPIE_QUICK_CLIP_DIR = prevDir
+    rmSync(clipRoot, { recursive: true, force: true })
   }
 })
 
